@@ -241,9 +241,45 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, pathlib, sys
+
+          # Always leave a status file, even when the scanner wrote nothing. Without
+          # it the artifact upload finds no files, uploads nothing, and the report job
+          # cannot tell "there were no dependencies to scan" from "the pipeline broke".
+          #
+          # The distinction is made by looking for manifests ourselves rather than by
+          # reading the scanner's exit code: osv-scanner exits 128 for "No package
+          # sources found" but also non-zero when it finds vulnerabilities, and a
+          # Docker action's exit code is not exposed to later steps anyway.
+          MANIFESTS = (
+              "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+              "requirements.txt", "poetry.lock", "uv.lock", "Pipfile.lock", "pyproject.toml",
+              "go.mod", "go.sum", "Cargo.lock", "Gemfile.lock", "composer.lock",
+              "pom.xml", "gradle.lockfile", "packages.lock.json", "mix.lock",
+              "pubspec.lock", "conan.lock", "vcpkg.json", "Package.resolved",
+          )
+          root = pathlib.Path(".")
+          found = sorted({
+              str(m.relative_to(root))
+              for name in MANIFESTS
+              for m in root.rglob(name)
+              if ".git/" not in str(m)
+          })
+
           p = pathlib.Path("osv.json")
+          status = {
+              "output_written": p.exists(),
+              "manifests_found": found[:50],
+              "manifest_count": len(found),
+          }
+          pathlib.Path("osv-status.json").write_text(json.dumps(status))
+
           if not p.exists():
-              print("osv.json missing; scanner produced no output.")
+              if found:
+                  print(f"::error::osv.json is missing even though {len(found)} manifest(s) "
+                        "were found. The scanner did not produce output — treat this run as "
+                        "having no dependency coverage.")
+              else:
+                  print("No manifests or lockfiles in this repository; nothing for OSV to scan.")
               sys.exit(0)
           data = json.loads(p.read_text())
           fixable, unfixable = [], []
@@ -286,7 +322,13 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: osv-results
-          path: osv.json
+          # osv-status.json is always written, so this artifact always exists. That
+          # matters twice over: the report job needs it to explain an absent osv.json,
+          # and a run with only one artifact triggers a path quirk in
+          # download-artifact (see the report job).
+          path: |
+            osv.json
+            osv-status.json
           retention-days: 14
 
   # ── 3b. Surface the scan results in the PR itself. ──
@@ -333,14 +375,33 @@ jobs:
           def env(k):
               return os.environ.get(k, "skipped")
 
-          def missing(job_result, path):
+          def find(name):
+              """Locate a results file without assuming the artifact layout.
+
+              download-artifact is documented to create one directory per artifact when
+              no `name` is given, and it does — except when the run produced exactly ONE
+              artifact, where the contents land flat in `path` instead. A repo with no
+              lockfiles produces no osv artifact, so semgrep's is the only one, and the
+              hardcoded results/semgrep-results/semgrep.json then misses a file that is
+              present in the artifact. The report claimed NO scan coverage while Semgrep
+              had in fact scanned cleanly — the precise false alarm this job exists to
+              prevent, pointed the wrong way.
+
+              Searching instead of assuming makes the layout irrelevant."""
+              root = pathlib.Path("results")
+              for cand in (root / name, *sorted(root.glob("*/" + name)), *sorted(root.rglob(name))):
+                  if cand.is_file():
+                      return cand
+              return None
+
+          def missing(job_result, name):
               """A job that ran to completion but left no artifact is a broken pipeline,
               not a clean result. Report it loudly rather than rendering silence, which
               would read as 'nothing found'."""
-              if job_result in ("success", "failure") and not path.exists():
+              if job_result in ("success", "failure"):
                   return ("- **Reporting is broken**: `%s` ran but its results file is "
                           "missing. Treat this run as having produced NO scan coverage. "
-                          "[Run log](%s)" % (path.name, os.environ["RUN_URL"]))
+                          "[Run log](%s)" % (name, os.environ["RUN_URL"]))
               return None
 
           # --- secrets: pass/fail only, it deliberately prints nothing on success
@@ -355,8 +416,8 @@ jobs:
               out.append("- Secrets: not run\n")
 
           # --- semgrep
-          p = pathlib.Path("results/semgrep-results/semgrep.json")
-          if p.exists():
+          p = find("semgrep.json")
+          if p:
               res = json.loads(p.read_text()).get("results", [])
               by = {}
               for x in res:
@@ -373,17 +434,17 @@ jobs:
                           out.append("- **%s** `%s:%d` — %s" %
                                      (sev, x["path"], x["start"]["line"], msg))
                   out.append("")
+          elif env("SAST_RESULT") == "skipped":
+              out.append("- SAST: not run\n")
           else:
-              m = missing(env("SAST_RESULT"), p)
+              m = missing(env("SAST_RESULT"), "semgrep.json")
               if m:
                   findings = True
                   out.append(m)
-              elif env("SAST_RESULT") == "skipped":
-                  out.append("- SAST: not run\n")
 
           # --- dependencies
-          p = pathlib.Path("results/osv-results/osv.json")
-          if p.exists():
+          p = find("osv.json")
+          if p:
               data = json.loads(p.read_text())
               # Group by package. A single outdated dependency can carry 15 advisories;
               # listing them flat lets one package crowd every other one out of the cap,
@@ -430,13 +491,25 @@ jobs:
                       out.append("\n_…and %d more package(s). Full list in the "
                                  "`osv-results` artifact._" % (len(ordered) - 12))
                   out.append("")
+          elif env("DEPS_RESULT") == "skipped":
+              out.append("- Dependencies: not run\n")
           else:
-              m = missing(env("DEPS_RESULT"), p)
-              if m:
-                  findings = True
-                  out.append(m)
-              elif env("DEPS_RESULT") == "skipped":
-                  out.append("- Dependencies: not run\n")
+              # An absent osv.json is only a broken pipeline if there was something to
+              # scan. The deps job records that verdict in osv-status.json, which it
+              # always writes, so this distinction never rests on an exit code.
+              st = find("osv-status.json")
+              info = json.loads(st.read_text()) if st else None
+              if info is not None and not info.get("manifest_count"):
+                  out.append("- Dependencies: no manifests or lockfiles in this repository, "
+                             "so there was nothing to scan.\n")
+              else:
+                  m = missing(env("DEPS_RESULT"), "osv.json")
+                  if m:
+                      findings = True
+                      if info:
+                          m += ("  \n  %d manifest(s) were present, so this is not an empty "
+                                "repository." % info.get("manifest_count", 0))
+                      out.append(m)
 
           out.append("\n---")
           out.append("_Deterministic scans. The advisory LLM review comments separately, "

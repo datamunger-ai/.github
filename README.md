@@ -126,16 +126,23 @@ enrolled repositories — it is one place to rotate instead of N.
 > is the designed degradation, not a failure — no job goes red.
 >
 > The keypair is already generated (`~/.ssh/datamunger_orgcfg_ed25519`, fingerprint
-> `SHA256:r+TP7uO0L+Ltcdpg0iNvy/HLqrJDMkS1eHEAcEMdC5M`), its private half is already
-> stored in the Keychain as `datamunger-orgcfg-ssh-key` and already distributed as
-> `ORG_CONFIG_SSH_KEY` to every enrolled repo. So once an owner (`skylinezum`) ticks
-> *Organization settings → Repository → Deploy keys → allow*, the whole lane comes up
-> with one command and no re-distribution:
+> `SHA256:r+TP7uO0L+Ltcdpg0iNvy/HLqrJDMkS1eHEAcEMdC5M`) and its private half is stored
+> in the Keychain as `datamunger-orgcfg-ssh-key` and as a secret on this repository.
+>
+> It is deliberately **not** on the enrolled repos. The gate step tests only whether
+> the secret is non-empty, so a private key whose public half is unregistered turns the
+> designed skip into `git@github.com: Permission denied (publickey)` — a red
+> `llm-review` on every PR, hidden from the overall result by `continue-on-error` but
+> visible in the checks list. An absent secret is the state that degrades quietly.
+>
+> So once an owner (`skylinezum`) ticks *Organization settings → Repository → Deploy
+> keys → allow*, it takes two commands:
 >
 > ```bash
 > gh api -X POST repos/datamunger-ai/.github/keys \
 >   -f title='pr-checks config read-only (deploy key)' \
 >   -f key="$(cat ~/.ssh/datamunger_orgcfg_ed25519.pub)" -F read_only=true
+> ./scripts/set-secrets.sh --all-enrolled     # distributes the private half
 > ```
 >
 > If that policy is not going to change, the alternative that needs no credential at
