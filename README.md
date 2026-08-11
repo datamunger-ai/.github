@@ -115,6 +115,35 @@ enrolled repositories — it is one place to rotate instead of N.
 
 ### 3b. Give enrolled repos read access to this one
 
+> **Blocked in this org right now.** `datamunger-ai` sets
+> `deploy_keys_enabled_for_repositories = false`, an organization-wide policy, so
+> `POST /repos/datamunger-ai/.github/keys` answers
+> `422 "Deploy keys are disabled for this repository"`. There is no per-repository
+> override — the setting exists only at org level.
+>
+> Consequence: the deterministic jobs (`secrets`, `sast`, `deps`) are fully live, and
+> `llm-review` logs `ORG_CONFIG_SSH_KEY is not set ... skipping` and does nothing. That
+> is the designed degradation, not a failure — no job goes red.
+>
+> The keypair is already generated (`~/.ssh/datamunger_orgcfg_ed25519`, fingerprint
+> `SHA256:r+TP7uO0L+Ltcdpg0iNvy/HLqrJDMkS1eHEAcEMdC5M`), its private half is already
+> stored in the Keychain as `datamunger-orgcfg-ssh-key` and already distributed as
+> `ORG_CONFIG_SSH_KEY` to every enrolled repo. So once an owner (`skylinezum`) ticks
+> *Organization settings → Repository → Deploy keys → allow*, the whole lane comes up
+> with one command and no re-distribution:
+>
+> ```bash
+> gh api -X POST repos/datamunger-ai/.github/keys \
+>   -f title='pr-checks config read-only (deploy key)' \
+>   -f key="$(cat ~/.ssh/datamunger_orgcfg_ed25519.pub)" -F read_only=true
+> ```
+>
+> If that policy is not going to change, the alternative that needs no credential at
+> all is making this repository public — a public repo is cloned by the caller's own
+> `GITHUB_TOKEN`, so `ORG_CONFIG_SSH_KEY` disappears from the caller workflow. That
+> publishes the workflow logic and review prompts; there are no secrets in them.
+
+
 The LLM review job reads its configuration and review skills from this repository.
 A job's own `GITHUB_TOKEN` is scoped to the repository that triggered it and cannot
 clone another private repo — the checkout fails with `Repository not found`.
