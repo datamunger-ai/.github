@@ -1,0 +1,6 @@
+# Local agent scratch state: session transcripts, tool telemetry, HUD caches.
+# Machine- and session-specific, so it conflicts on every pull and belongs to
+# nobody. Project-scoped skills under .omc/skills/ are the deliberate exception.
+.omc/
+!.omc/skills/
+!.omc/skills/**

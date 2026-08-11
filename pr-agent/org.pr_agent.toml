@@ -1,0 +1,185 @@
+# Org-wide PR-Agent tuning for datamunger-ai.
+#
+# Loaded via CONFIG__EXTRA_CONFIG_URL pointing at this file's checked-out path.
+# It is merged per-section over the shipped configuration.toml and *before* any
+# repo-local .pr_agent.toml, so a product repo can still override a single key
+# without copying this whole file.
+#
+# NO SECRETS HERE. The router key comes from the LLM_ROUTER_KEY org secret,
+# injected as OPENROUTER__KEY by the reusable workflow.
+#
+# Design intent: a *miss* is cheap and a *false pass* is impossible — the tool is
+# never allowed to say "this PR looks fine".
+
+[config]
+# Every id here is resolved by the datamunger LiteLLM router, never by the upstream
+# vendor directly. Two different prefixes do that, and they are not interchangeable:
+#
+#   openai/<router-id>       LiteLLM strips "openai/" and sends the rest to
+#                            OPENAI__API_BASE, which the reusable workflow points at
+#                            the router. This is how a vertex_ai/... or anthropic/...
+#                            id reaches us: writing the bare id instead would make
+#                            LiteLLM call Google or Anthropic directly, with
+#                            credentials the job does not have.
+#   openrouter/openrouter/…  LiteLLM strips one "openrouter/" and the router resolves
+#                            what is left. Only ids with this prefix are affected by
+#                            the [openrouter] section below.
+#
+# Measured 2026-08-10, 42k-token diff, three trials each, through the router:
+#   vertex_ai/claude-haiku-4-5@20251001   8.4-9.2s   621-680 completion tokens
+#   anthropic/claude-haiku-4-5            9-11s      589-773
+#   vertex_ai/claude-sonnet-4-6           18-19s     687-758   ~3x the price
+#   poolside/laguna-s-2.1:free            7-288s     390-13233 (see [openrouter])
+# At roughly 42.5k prompt + 750 completion tokens a review costs about $0.046 on
+# Haiku and $0.139 on Sonnet, so ~$14 vs ~$42 a month at 300 reviews.
+#
+# Haiku on Vertex is the primary because it was both the fastest and the steadiest.
+# The first fallback is the same model class reached through the router's direct
+# Anthropic deployment, so a Vertex-side outage does not change the review's
+# character. The last fallback is free: if both paid paths break, an advisory review
+# from a weaker model still beats no review, and it cannot fail the build either way.
+#
+# Note the pinned @20251001: Vertex has no Haiku on `global` unless it is enabled in
+# the project, and `vertex_ai/claude-haiku-4-5@default` still 404s. Re-check with a
+# real request before assuming a new Claude id resolves — of 37 vertex_ai/claude ids
+# the router advertises, only haiku-4-5, sonnet-4-6 and opus-4-8 actually answer.
+model = "openai/vertex_ai/claude-haiku-4-5@20251001"
+fallback_models = [
+    "openai/anthropic/claude-haiku-4-5",
+    "openrouter/openrouter/poolside/laguna-s-2.1:free",
+]
+# The prefixed forms above do not match pr_agent/algo/__init__.py::MAX_TOKENS, so the
+# limit has to be stated. 200k is Haiku 4.5's context window.
+custom_model_max_tokens = 200000
+# Cover the whole diff on large PRs. A silently clipped review that still renders
+# as a complete review is exactly the false-assurance failure we are designing out.
+max_model_tokens = 120000
+# Not an upper bound in practice: a CI review measured 409s and 435s inside a single
+# call with this set to 180. That was the free model running away, which the cap in
+# [openrouter] now bounds; the job's timeout-minutes remains the only hard ceiling.
+ai_timeout = 180
+
+[github_action_config]
+# Without this PR-Agent only ever reviews the FIRST push of a pull request.
+# github_action_runner.py acts on pr_actions = [opened, reopened, ready_for_review,
+# review_requested]; every later push fires `synchronize`, which it logs as
+# "Skipping action: synchronize" and drops. A reviewer pushing fixes would never
+# be re-reviewed, which is the case that matters most.
+handle_push_trigger = true
+push_commands = ["/review"]
+# Defaults, restated because they are what keeps this from looping: a merge commit
+# or a bot's push does not re-trigger a review.
+push_trigger_ignore_merge_commits = true
+push_trigger_ignore_bot_commits = true
+
+[openrouter]
+# Applies ONLY to models addressed as "openrouter/..." — here, the free last-resort
+# fallback. The key and api_base are injected as OPENROUTER__KEY / OPENROUTER__API_BASE
+# by the reusable workflow, never from this file.
+#
+# Both keys below are read by litellm_ai_handler for openrouter/* models specifically;
+# their `[config]` namesakes are not equivalent. config.reasoning_effort only reaches
+# gpt-5* and the SUPPORT_REASONING_EFFORT_MODELS list, so for these ids it does
+# nothing — moving this key out of this section silently disables it.
+reasoning_effort = "none"  # -> extra_body.reasoning = {"enabled": false}
+
+# Bounds the failure that produced the router's 600s slow-response alerts. Measured
+# 2026-08-10 on poolside/laguna-s-2.1:free with a 42k-token prompt: the same request
+# usually returns ~390 completion tokens in ~10s, but occasionally runs away — one
+# trial emitted 13,233 tokens over 288s, and two CI reviews took 409s and 435s. Free
+# generation runs at roughly 40-45 tok/s, so an uncapped runaway becomes minutes.
+# 4000 tokens is ~5x a normal review and ~90s at that rate.
+#
+# What the slowness is NOT: rate limiting returns a fast 429 (gemma-4-31b:free does
+# so in ~23s, every time), and prompt size is cheap (42k tokens ingest in ~10s).
+max_tokens = 4000
+
+[pr_reviewer]
+num_max_findings = 2
+
+# The single most important key in this file. With false, PR-Agent posts NOTHING
+# when it finds nothing. An absent comment reads as "no signal"; a green comment
+# reads as "reviewed and approved", which a free 30B model has not earned.
+publish_output_no_suggestions = false
+
+# Sub-sections that produce confident-sounding *assertions* rather than findings.
+# A wrong assertion is worse than no assertion.
+require_ticket_analysis_review = false
+require_estimate_effort_to_review = false
+require_score_review = false
+require_can_be_split_review = false
+require_todo_scan = false
+
+# Kept. Both are mechanical, and the security label is asymmetric: pr_reviewer.py
+# only ever adds 'Possible security concern' on a positive answer. There is no
+# "secure" label, so this channel can raise an alarm but never grant clearance.
+require_tests_review = true
+require_security_review = true
+enable_review_labels_security = true
+enable_review_labels_effort = false
+
+persistent_comment = true
+
+extra_instructions = """\
+You are a low-confidence assistant, not an approver. Report only defects a reviewer
+can confirm from the diff alone:
+- Report only if you can name the concrete input or state that triggers the wrong
+  behaviour. If you cannot, drop the finding.
+- Do not report style, naming, formatting, readability, or "consider extracting".
+- Do not report missing tests, missing docs, or missing error handling unless the
+  absence causes a specific failure you can describe.
+- Do not restate what the PR does, and do not comment on things you were not asked about.
+- Never state or imply that the PR is correct, safe, complete, or ready to merge.
+  Silence is the only signal you may give for "found nothing".
+- Prefer an empty findings list over a speculative one.
+- start_line/end_line must bracket only the offending statements — at most ~15 lines.
+  Never span a whole file or a whole function; the range is rendered verbatim into
+  the comment, so a wide range buries the finding in unrelated code.
+- Secret scanning, SAST and dependency CVEs are already covered by dedicated blocking
+  jobs in CI. Do not duplicate them. Your value is the class those tools structurally
+  cannot see: a missing authorization check, a guard that moved but was not re-called,
+  a state transition without a lock, an invariant the diff quietly breaks.
+"""
+
+[pr_code_suggestions]
+focus_only_on_problems = true
+suggestions_score_threshold = 6
+num_code_suggestions_per_chunk = 2
+publish_output_no_suggestions = false
+# A checkbox click must never stand in for human approval.
+demand_code_suggestions_self_review = false
+approve_pr_on_self_review = false
+extra_instructions = """\
+Suggest a change only when the current code is wrong or will break under a case you
+can name. No refactors, no style, no defensive-programming boilerplate.
+"""
+
+# Org-wide review guidance.
+#
+# NOTE: the [best_practices] section is NOT the mechanism to use. In this
+# open-source fork `relevant_best_practices` is hardcoded to "" in
+# pr_agent/tools/pr_code_suggestions.py and no prompt template references it —
+# that section is only consumed by Qodo's hosted service. Writing guidance there
+# has no effect.
+#
+# The two channels that ARE live in review/improve/describe:
+#   1. [skills]                — filesystem SKILL.md dirs, org-wide. Used here.
+#   2. config.repo_context_files — per-repo files (AGENTS.md by default).
+#
+# The reusable workflow checks this repo out to $GITHUB_WORKSPACE/.orgconfig and
+# points skills.paths at it. Activation is description-based: all skills are
+# injected with their name + description and the model picks what applies, so
+# a Rust repo is not harmed by a Python-specific skill also being present.
+#
+# Only the cross-stack skill ships here (~1.1k tokens against the 8k budget below).
+# The stark-tech-space copy also carries FastAPI/SQLAlchemy and NestJS/Prisma skills;
+# nothing in datamunger-ai uses those stacks — sentinel_device is uvicorn +
+# connect-python + surrealdb, the front-ends are Vite/Tauri React, llm-local-proxy is
+# Rust — so shipping them would spend prompt budget inviting findings about libraries
+# that are not present. Write stack skills here once there is a real backlog of
+# recurring findings to distil; inventing them up front produces generic advice the
+# model already knows.
+[skills]
+enabled = true
+paths = ["$GITHUB_WORKSPACE/.orgconfig/best-practices"]
+max_skills_tokens = 8000

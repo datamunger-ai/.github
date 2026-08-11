@@ -1,0 +1,552 @@
+name: PR Checks (reusable)
+
+# Org-wide PR gate for datamunger-ai.
+#
+# Gating philosophy — deterministic tools decide merges, the LLM never does:
+#   secrets  -> BLOCKING. A verified live credential in a diff is never acceptable.
+#   sast     -> BLOCKING on ERROR severity only. WARNING/INFO are reported, not gated.
+#   deps     -> BLOCKING on a vulnerability that has a fix available.
+#   llm      -> ADVISORY ONLY. continue-on-error, and it must never be a required check.
+#
+# Private repos in this org do NOT have GitHub Code Security ($30/committer/mo), so
+# SARIF upload to the Security tab is off by default. Findings land in the job summary
+# and in build artifacts instead. Flip `upload_sarif` if the org ever buys the licence.
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: 'Runner label. Use "self-hosted" for repos with a dedicated runner.'
+        type: string
+        default: 'ubuntu-latest'
+      semgrep_rulesets:
+        description: >-
+          Space-separated Semgrep registry rulesets, each passed as its own --config.
+          Verified to resolve: p/default p/owasp-top-ten p/cwe-top-25 p/secrets
+          p/typescript p/javascript p/nodejs p/react p/nestjs p/python p/rust.
+          (p/express and p/prisma do NOT exist — do not add them.)
+        type: string
+        default: 'p/default p/owasp-top-ten p/secrets'
+      run_secrets:
+        type: boolean
+        default: true
+      run_sast:
+        type: boolean
+        default: true
+      run_deps:
+        type: boolean
+        default: true
+      run_llm_review:
+        type: boolean
+        default: true
+      block_on_sast:
+        description: 'Fail the PR on Semgrep ERROR-severity findings.'
+        type: boolean
+        default: true
+      block_on_deps:
+        description: 'Fail the PR on dependency vulnerabilities that have a fix available.'
+        type: boolean
+        default: true
+      upload_sarif:
+        description: 'Requires GitHub Code Security on private repos. Leave false unless licensed.'
+        type: boolean
+        default: false
+      llm_commands:
+        description: 'pr-agent commands to run. review only by default; add improve when you want inline suggestions.'
+        type: string
+        default: 'review'
+    secrets:
+      LLM_ROUTER_KEY:
+        description: 'API key for the LiteLLM router that fronts OpenRouter.'
+        required: false
+      ORG_CONFIG_SSH_KEY:
+        description: >-
+          Private half of a read-only deploy key on datamunger-ai/.github, used
+          to fetch the central PR-Agent config and review skills. The job's own
+          GITHUB_TOKEN is scoped to the calling repository and cannot clone another
+          private repo ("Repository not found"), so an explicit credential is
+          required. A deploy key rather than a PAT: it is scoped to exactly one
+          repository, is read-only, is not tied to a person's account, and can be
+          created through the API. Without it the LLM review is skipped rather than
+          run with stock settings.
+        required: false
+
+concurrency:
+  group: pr-checks-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── 1. Secrets: blocking. Diff-only, so old history noise does not block new PRs. ──
+  secrets:
+    if: inputs.run_secrets
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # TruffleHog walks base..head, so the full history for that range must exist.
+          fetch-depth: 0
+
+      - name: TruffleHog (PR diff only)
+        uses: trufflesecurity/trufflehog@6f3c981e7b77f235fd2702dd74af25fc4b72bf11 # v3.96.0
+        with:
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          # verified = confirmed live by an API call. unknown = verification errored out,
+          # which is still worth blocking on: an unverifiable key is not a safe key.
+          # Do NOT add --fail here: the action already appends it, and trufflehog
+          # rejects the repeated flag with "flag 'fail' cannot be repeated".
+          #
+          # Lob is excluded because its key format is `test_` + 35 chars, i.e. exactly
+          # 40 characters starting with `test_` — which is also the shape of a great
+          # many pytest function names. One PR hit 11 of them at once
+          # (`test_out_of_range_variant_does_not_raise` and friends), and Lob's
+          # verification endpoint accepts anything in test mode, so they came back
+          # *verified* and blocked the PR outright.
+          #
+          # Renaming the tests does not help: TruffleHog walks each commit's diff, so
+          # the string stays in range even after a later commit renames it. The choice
+          # is between excluding the detector and telling everyone to keep test names
+          # off a particular character count.
+          extra_args: --results=verified,unknown --exclude-detectors=lob
+
+  # ── 2. SAST: Semgrep CE. No SEMGREP_APP_TOKEN, no account, no telemetry upload. ──
+  sast:
+    if: inputs.run_sast
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # Only consumed when upload_sarif is true; harmless otherwise.
+      security-events: write
+      actions: read
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Build --config flags
+        id: cfg
+        run: |
+          flags=""
+          for r in ${{ inputs.semgrep_rulesets }}; do
+            flags="$flags --config=$r"
+          done
+          echo "flags=$flags" >> "$GITHUB_OUTPUT"
+
+      - name: Semgrep diff scan
+        id: scan
+        # `semgrep ci` would demand SEMGREP_APP_TOKEN and ignores --config.
+        # `semgrep scan --baseline-commit` gives the same diff-aware behaviour for free.
+        run: |
+          set +e
+          semgrep scan ${{ steps.cfg.outputs.flags }} \
+            --baseline-commit "${{ github.event.pull_request.base.sha }}" \
+            --sarif-output=semgrep.sarif \
+            --json-output=semgrep.json \
+            --metrics=off \
+            --quiet
+          echo "scan_exit=$?" >> "$GITHUB_OUTPUT"
+          set -e
+
+      - name: Summarise findings
+        id: report
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os, pathlib
+          p = pathlib.Path("semgrep.json")
+          results = json.loads(p.read_text())["results"] if p.exists() else []
+          buckets = {"ERROR": [], "WARNING": [], "INFO": []}
+          for r in results:
+              buckets.setdefault(r["extra"].get("severity", "INFO"), []).append(r)
+          print("## Semgrep\n")
+          if not results:
+              print("No new findings introduced by this PR.\n")
+          for sev in ("ERROR", "WARNING", "INFO"):
+              rows = buckets.get(sev) or []
+              if not rows:
+                  continue
+              print(f"### {sev} ({len(rows)})\n")
+              for r in rows[:25]:
+                  loc = f'{r["path"]}:{r["start"]["line"]}'
+                  print(f'- `{loc}` — {r["extra"].get("message","").splitlines()[0]}  \n  rule: `{r["check_id"]}`')
+              if len(rows) > 25:
+                  print(f"\n_…and {len(rows)-25} more._")
+              print()
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f'error_count={len(buckets.get("ERROR") or [])}\n')
+          PY
+
+      - name: Upload SARIF
+        if: inputs.upload_sarif && always()
+        uses: github/codeql-action/upload-sarif@e4fba868fa4b1b91e1fdab776edc8cfbe6e9fb81 # v4.37.3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - name: Keep results as an artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: semgrep-results
+          path: |
+            semgrep.sarif
+            semgrep.json
+          retention-days: 14
+
+      - name: Gate on ERROR severity
+        if: inputs.block_on_sast
+        run: |
+          n="${{ steps.report.outputs.error_count }}"
+          if [ "${n:-0}" -gt 0 ]; then
+            echo "::error::Semgrep found $n ERROR-severity issue(s) introduced by this PR."
+            exit 1
+          fi
+          echo "No ERROR-severity findings."
+
+  # ── 3. Dependencies: OSV. PR mode reports only what this PR introduces. ──
+  deps:
+    if: inputs.run_deps
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: OSV-Scanner
+        id: osv
+        continue-on-error: true
+        # The action lives in a SUBDIRECTORY of the repo; `google/osv-scanner-action@ref`
+        # has no action.yml at its root and fails with "Top level 'runs:' section is
+        # required". Its only input is scan-args — upload-sarif/results-format belong to
+        # the bundled reusable workflows, which we cannot use because they force a SARIF
+        # upload that needs Code Security on private repos.
+        uses: google/osv-scanner-action/osv-scanner-action@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
+        with:
+          # Docker action: the workspace is mounted at /github/workspace inside it.
+          scan-args: |-
+            --recursive
+            --format=json
+            --output=/github/workspace/osv.json
+            ./
+
+      - name: Summarise and gate
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          p = pathlib.Path("osv.json")
+          if not p.exists():
+              print("osv.json missing; scanner produced no output.")
+              sys.exit(0)
+          data = json.loads(p.read_text())
+          fixable, unfixable = [], []
+          for res in data.get("results", []):
+              for pkg in res.get("packages", []):
+                  name = pkg["package"]["name"]
+                  ver = pkg["package"].get("version", "?")
+                  for v in pkg.get("vulnerabilities", []):
+                      # Any range type counts: PyPI advisories use ECOSYSTEM ranges,
+                      # npm ones use SEMVER. Keying on one type silently marks the
+                      # other ecosystem's fixable CVEs as unfixable, i.e. not blocking.
+                      has_fix = any(
+                          "fixed" in e
+                          for a in v.get("affected", [])
+                          for ev in a.get("ranges", [])
+                          for e in ev.get("events", [])
+                      )
+                      row = f'- `{name}@{ver}` — {v["id"]}: {(v.get("summary") or "").strip()}'
+                      (fixable if has_fix else unfixable).append(row)
+          lines = ["## Dependencies (OSV)\n"]
+          if not fixable and not unfixable:
+              lines.append("No known vulnerabilities.\n")
+          if fixable:
+              lines.append(f"### Fix available ({len(fixable)}) — blocking\n")
+              lines += fixable[:40]
+          if unfixable:
+              lines.append(f"\n### No fix available ({len(unfixable)}) — reported only\n")
+              lines += unfixable[:40]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(lines) + "\n")
+          if fixable and os.environ.get("BLOCK") == "true":
+              print(f"::error::{len(fixable)} dependency vulnerability(ies) with an available fix.")
+              sys.exit(1)
+          PY
+        env:
+          BLOCK: ${{ inputs.block_on_deps }}
+
+      - name: Keep results as an artifact
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: osv-results
+          path: osv.json
+          retention-days: 14
+
+  # ── 3b. Surface the scan results in the PR itself. ──
+  # A green check tells a reviewer nothing, and a finding parked in a job summary
+  # two clicks into the Actions tab is a finding nobody reads. This posts ONE
+  # sticky comment when there is something to act on, edits it in place on
+  # re-runs, and deletes it once the PR is clean — so the presence of a comment
+  # means "there is work here" and its absence means "no signal", never "approved".
+  report:
+    needs: [secrets, sast, deps]
+    if: always() && github.event.pull_request.head.repo.fork == false
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download scan results
+        continue-on-error: true   # a skipped job leaves no artifact; that is not an error
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: results
+          # Do NOT pass run-id/github-token here. They switch the action to the REST
+          # API path, which needs `actions: read` that this job deliberately does not
+          # have — it 403s, and continue-on-error then turns the failure into an empty
+          # report. Same-run artifacts come from the runtime artifact service instead.
+
+      - name: Build the comment
+        id: build
+        env:
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+          SAST_RESULT: ${{ needs.sast.result }}
+          DEPS_RESULT: ${{ needs.deps.result }}
+          BLOCK_SAST: ${{ inputs.block_on_sast }}
+          BLOCK_DEPS: ${{ inputs.block_on_deps }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          MARKER = "<!-- dm-pr-checks -->"
+          out, findings = [MARKER, "## PR checks\n"], False
+
+          def env(k):
+              return os.environ.get(k, "skipped")
+
+          def missing(job_result, path):
+              """A job that ran to completion but left no artifact is a broken pipeline,
+              not a clean result. Report it loudly rather than rendering silence, which
+              would read as 'nothing found'."""
+              if job_result in ("success", "failure") and not path.exists():
+                  return ("- **Reporting is broken**: `%s` ran but its results file is "
+                          "missing. Treat this run as having produced NO scan coverage. "
+                          "[Run log](%s)" % (path.name, os.environ["RUN_URL"]))
+              return None
+
+          # --- secrets: pass/fail only, it deliberately prints nothing on success
+          r = env("SECRETS_RESULT")
+          if r == "failure":
+              findings = True
+              out.append("### Secrets — **blocked**\n")
+              out.append("TruffleHog found a credential in this diff. This gate is not "
+                         "advisory: rotate the credential, then remove it from the branch "
+                         "history. See the [run log](%s).\n" % os.environ["RUN_URL"])
+          elif r == "skipped":
+              out.append("- Secrets: not run\n")
+
+          # --- semgrep
+          p = pathlib.Path("results/semgrep-results/semgrep.json")
+          if p.exists():
+              res = json.loads(p.read_text()).get("results", [])
+              by = {}
+              for x in res:
+                  by.setdefault(x["extra"].get("severity", "INFO"), []).append(x)
+              errs = by.get("ERROR") or []
+              if res:
+                  findings = True
+                  gate = "blocking" if os.environ["BLOCK_SAST"] == "true" else "reporting only"
+                  out.append("### Semgrep — %d new finding(s) (%d ERROR, %s)\n"
+                             % (len(res), len(errs), gate))
+                  for sev in ("ERROR", "WARNING", "INFO"):
+                      for x in (by.get(sev) or [])[:10]:
+                          msg = (x["extra"].get("message") or "").splitlines()[0]
+                          out.append("- **%s** `%s:%d` — %s" %
+                                     (sev, x["path"], x["start"]["line"], msg))
+                  out.append("")
+          else:
+              m = missing(env("SAST_RESULT"), p)
+              if m:
+                  findings = True
+                  out.append(m)
+              elif env("SAST_RESULT") == "skipped":
+                  out.append("- SAST: not run\n")
+
+          # --- dependencies
+          p = pathlib.Path("results/osv-results/osv.json")
+          if p.exists():
+              data = json.loads(p.read_text())
+              # Group by package. A single outdated dependency can carry 15 advisories;
+              # listing them flat lets one package crowd every other one out of the cap,
+              # and the actionable unit is "upgrade this package" either way.
+              pkgs, n_fix, n_nofix = {}, 0, 0
+              for src in data.get("results", []):
+                  for pkg in src.get("packages", []):
+                      key = "%s@%s" % (pkg["package"]["name"], pkg["package"].get("version", "?"))
+                      for v in pkg.get("vulnerabilities", []):
+                          has_fix = any(
+                              "fixed" in e
+                              for a in v.get("affected", [])
+                              for rg in a.get("ranges", [])
+                              for e in rg.get("events", [])
+                          )
+                          e = pkgs.setdefault(key, {"fix": 0, "nofix": 0, "ids": [], "why": ""})
+                          if has_fix:
+                              e["fix"] += 1
+                              n_fix += 1
+                          else:
+                              e["nofix"] += 1
+                              n_nofix += 1
+                          e["ids"].append(v["id"])
+                          # Many OSV records carry an empty summary; keep the first
+                          # non-empty one so the line says something useful.
+                          if not e["why"]:
+                              e["why"] = (v.get("summary") or "").strip()
+              if pkgs:
+                  findings = True
+                  gate = "blocking" if os.environ["BLOCK_DEPS"] == "true" else "reporting only"
+                  out.append("### Dependencies — %d package(s), %d advisories with a fix "
+                             "available (%s), %d without\n"
+                             % (len(pkgs), n_fix, gate, n_nofix))
+                  ordered = sorted(pkgs.items(), key=lambda kv: -(kv[1]["fix"] + kv[1]["nofix"]))
+                  for key, e in ordered[:12]:
+                      tag = "fix available" if e["fix"] else "no fix"
+                      why = " — %s" % e["why"] if e["why"] else ""
+                      out.append("- `%s` — %d advisor%s, %s%s  \n  [%s](https://osv.dev/vulnerability/%s)%s"
+                                 % (key, e["fix"] + e["nofix"],
+                                    "y" if e["fix"] + e["nofix"] == 1 else "ies",
+                                    tag, why, e["ids"][0], e["ids"][0],
+                                    " +%d more" % (len(e["ids"]) - 1) if len(e["ids"]) > 1 else ""))
+                  if len(ordered) > 12:
+                      out.append("\n_…and %d more package(s). Full list in the "
+                                 "`osv-results` artifact._" % (len(ordered) - 12))
+                  out.append("")
+          else:
+              m = missing(env("DEPS_RESULT"), p)
+              if m:
+                  findings = True
+                  out.append(m)
+              elif env("DEPS_RESULT") == "skipped":
+                  out.append("- Dependencies: not run\n")
+
+          out.append("\n---")
+          out.append("_Deterministic scans. The advisory LLM review comments separately, "
+                     "and only when it finds something — no comment from it is not an "
+                     "approval. [Full run](%s)._" % os.environ["RUN_URL"])
+
+          pathlib.Path("payload.json").write_text(json.dumps({"body": "\n".join(out)}))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("findings=%s\n" % ("true" if findings else "false"))
+          PY
+
+      - name: Upsert the PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          FINDINGS: ${{ steps.build.outputs.findings }}
+        run: |
+          existing=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+                       -q '.[] | select(.body | contains("<!-- dm-pr-checks -->")) | .id' \
+                     | head -1)
+          if [ "$FINDINGS" = "true" ]; then
+            if [ -n "$existing" ]; then
+              gh api -X PATCH "repos/$REPO/issues/comments/$existing" --input payload.json >/dev/null
+              echo "updated comment $existing"
+            else
+              gh api -X POST "repos/$REPO/issues/$PR/comments" --input payload.json >/dev/null
+              echo "posted a new comment"
+            fi
+          elif [ -n "$existing" ]; then
+            # Everything the previous run flagged is gone. Remove the comment rather
+            # than editing it to say "all clear" — a green comment is the signal this
+            # setup exists to avoid.
+            gh api -X DELETE "repos/$REPO/issues/comments/$existing" >/dev/null
+            echo "removed the stale comment $existing"
+          else
+            echo "nothing to report; no comment posted"
+          fi
+
+  # ── 4. LLM review: advisory. Never blocks, never gates, never approves. ──
+  llm-review:
+    # Fork PRs have no access to secrets; skip rather than fail confusingly.
+    if: inputs.run_llm_review && github.event.pull_request.head.repo.fork == false
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 25
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      # The `secrets` context is not available in a job-level `if:`, so gate the
+      # steps instead. No org config token means no tuning; running PR-Agent with
+      # stock settings would post the noisy "no issues found" comments this setup
+      # exists to suppress, so skipping is the correct fallback.
+      - name: Check for the org config key
+        id: gate
+        env:
+          K: ${{ secrets.ORG_CONFIG_SSH_KEY }}
+        run: |
+          if [ -z "$K" ]; then
+            echo "::notice::ORG_CONFIG_SSH_KEY is not set on this repository — skipping the advisory LLM review. See datamunger-ai/.github for setup."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.gate.outputs.ok == 'true'
+        with:
+          fetch-depth: 1
+
+      # The org-wide pr-agent tuning lives in this repo, not in each product repo.
+      # extra_config_url accepts a bare local path, so we check it out and point at it.
+      # This needs an explicit token: the job's GITHUB_TOKEN is scoped to the calling
+      # repository and cannot read another private repo.
+      - name: Fetch org pr-agent config
+        if: steps.gate.outputs.ok == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: datamunger-ai/.github
+          path: .orgconfig
+          ref: v1
+          ssh-key: ${{ secrets.ORG_CONFIG_SSH_KEY }}
+
+      - name: PR-Agent review
+        if: steps.gate.outputs.ok == 'true'
+        uses: The-PR-Agent/pr-agent@570f67ed5fc8db5be74c18df070bc20079b64b0d # v0.41.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Router credentials. Everything else comes from the org config file below.
+          #
+          # Both provider blocks point at the same router with the same key, because
+          # the model ids in that config arrive by two different routes. LiteLLM picks
+          # the provider from the model prefix, not from which keys exist:
+          #   openai/…      -> OPENAI__API_BASE. The only way a "vertex_ai/..." or
+          #                    "anthropic/..." id reaches the router instead of Google
+          #                    or Anthropic directly, which this job has no credentials
+          #                    for and which would bypass the router's accounting.
+          #   openrouter/…  -> OPENROUTER__API_BASE, used by the free fallback.
+          # Dropping either block does not fail loudly; it silently sends that half of
+          # the model list somewhere else.
+          OPENROUTER__KEY: ${{ secrets.LLM_ROUTER_KEY }}
+          OPENROUTER__API_BASE: https://llm-router.datamunger.io/v1
+          OPENAI__KEY: ${{ secrets.LLM_ROUTER_KEY }}
+          OPENAI__API_BASE: https://llm-router.datamunger.io/v1
+          # pr-agent is a Docker container action: GitHub mounts the workspace at
+          # /github/workspace inside the container. Do NOT use ${{ github.workspace }}
+          # here — that is the runner-host path and does not exist in the container.
+          CONFIG__EXTRA_CONFIG_URL: /github/workspace/.orgconfig/pr-agent/org.pr_agent.toml
+          GITHUB_ACTION_CONFIG__AUTO_REVIEW: ${{ contains(inputs.llm_commands, 'review') }}
+          GITHUB_ACTION_CONFIG__AUTO_DESCRIBE: ${{ contains(inputs.llm_commands, 'describe') }}
+          GITHUB_ACTION_CONFIG__AUTO_IMPROVE: ${{ contains(inputs.llm_commands, 'improve') }}

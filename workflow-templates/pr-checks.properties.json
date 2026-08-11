@@ -1,0 +1,7 @@
+{
+  "name": "PR Checks (datamunger-ai)",
+  "description": "Secret scanning, SAST, dependency scanning and advisory LLM review. Deterministic tools gate the merge; the LLM never does.",
+  "iconName": "octicon shield-check",
+  "categories": ["Security", "Code review"],
+  "filePatterns": ["package.json$", "pyproject.toml$", "requirements.txt$"]
+}
