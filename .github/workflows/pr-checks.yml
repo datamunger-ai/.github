@@ -1,0 +1,29 @@
+name: PR Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# A called workflow can only narrow the caller's GITHUB_TOKEN, never widen it.
+# These are the union of what the reusable workflow's jobs ask for; each job
+# there declares its own smaller subset. Dropping any of these produces a
+# startup_failure, not a runtime error.
+permissions:
+  contents: read
+  pull-requests: write   # llm-review posts the review comment
+  issues: write          # pr-agent writes through the issues API
+  security-events: write # only used when upload_sarif is true
+  actions: read
+
+jobs:
+  checks:
+    uses: datamunger-ai/.github/.github/workflows/reusable-pr-checks.yml@v1
+    with:
+      semgrep_rulesets: 'p/default p/owasp-top-ten p/secrets'
+      # Reporting only to start with. Flip to true once the first run's backlog
+      # of findings has been triaged.
+      block_on_sast: false
+      block_on_deps: false
+    secrets:
+      LLM_ROUTER_KEY: ${{ secrets.LLM_ROUTER_KEY }}
+      ORG_CONFIG_SSH_KEY: ${{ secrets.ORG_CONFIG_SSH_KEY }}
