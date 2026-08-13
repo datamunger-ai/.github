@@ -1,0 +1,41 @@
+name: Org PR Checks
+
+# The org-wide entry point, injected into every repository by the organization
+# ruleset "org PR checks required" rather than copied into each repo as a caller
+# workflow. That is why this file has a `pull_request` trigger and the reusable
+# workflow next to it does not: the ruleset only accepts workflows triggered by
+# pull_request, pull_request_target or merge_queue.
+#
+# One consequence of being org-wide: the Semgrep rulesets here are the union of
+# every language in the org, not a per-repo selection. That costs almost nothing,
+# because Semgrep rules are language-tagged and simply match nothing in a repo
+# that has no files of that language.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# A called workflow can only narrow the caller's GITHUB_TOKEN, never widen it.
+# These are the union of what the reusable workflow's jobs ask for; each job
+# there declares its own smaller subset. Dropping any of these produces a
+# startup_failure, not a runtime error.
+permissions:
+  contents: read
+  pull-requests: write   # llm-review posts the review comment
+  issues: write          # pr-agent writes through the issues API
+  security-events: write # only used when upload_sarif is true
+  actions: read
+
+jobs:
+  checks:
+    uses: datamunger-ai/.github/.github/workflows/reusable-pr-checks.yml@v1
+    with:
+      semgrep_rulesets: 'p/default p/owasp-top-ten p/secrets p/typescript p/javascript p/python p/rust'
+      # Reporting only until the first sweep's backlog has been triaged across
+      # the org. Flip both to true in one edit here, not in nineteen repos.
+      block_on_sast: false
+      block_on_deps: false
+    secrets:
+      # Organization secret, visible to the repositories in its scope. Repos
+      # outside that scope skip the advisory review and run everything else.
+      LLM_ROUTER_KEY: ${{ secrets.LLM_ROUTER_KEY }}

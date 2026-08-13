@@ -565,13 +565,13 @@ jobs:
       # steps instead. No org config token means no tuning; running PR-Agent with
       # stock settings would post the noisy "no issues found" comments this setup
       # exists to suppress, so skipping is the correct fallback.
-      - name: Check for the org config key
+      - name: Check for the router key
         id: gate
         env:
-          K: ${{ secrets.ORG_CONFIG_SSH_KEY }}
+          K: ${{ secrets.LLM_ROUTER_KEY }}
         run: |
           if [ -z "$K" ]; then
-            echo "::notice::ORG_CONFIG_SSH_KEY is not set on this repository — skipping the advisory LLM review. See datamunger-ai/.github for setup."
+            echo "::notice::LLM_ROUTER_KEY is not visible to this repository — skipping the advisory LLM review. See datamunger-ai/.github for setup."
             echo "ok=false" >> "$GITHUB_OUTPUT"
           else
             echo "ok=true" >> "$GITHUB_OUTPUT"
@@ -584,8 +584,9 @@ jobs:
 
       # The org-wide pr-agent tuning lives in this repo, not in each product repo.
       # extra_config_url accepts a bare local path, so we check it out and point at it.
-      # This needs an explicit token: the job's GITHUB_TOKEN is scoped to the calling
-      # repository and cannot read another private repo.
+      # datamunger-ai/.github is public, so the caller's own GITHUB_TOKEN is enough
+      # and no deploy key is involved. It was private until 13 Aug 2026, which is
+      # why ORG_CONFIG_SSH_KEY still exists below.
       - name: Fetch org pr-agent config
         if: steps.gate.outputs.ok == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -593,7 +594,6 @@ jobs:
           repository: datamunger-ai/.github
           path: .orgconfig
           ref: v1
-          ssh-key: ${{ secrets.ORG_CONFIG_SSH_KEY }}
 
       - name: PR-Agent review
         if: steps.gate.outputs.ok == 'true'
