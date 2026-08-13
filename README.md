@@ -4,13 +4,14 @@ Org-wide PR checks. Push this directory to a repository named **`.github`** unde
 the `datamunger-ai` organization.
 
 ```
-.github/workflows/reusable-pr-checks.yml   the callable workflow
-.github/workflows/distribute-secrets.yml   fan the two repo secrets out from here
-workflow-templates/pr-checks.yml           starter workflow shown in the Actions UI
+.github/workflows/org-pr-checks.yml        the org-wide entry point the ruleset injects
+.github/workflows/reusable-pr-checks.yml   the callable workflow it wraps
+.github/workflows/distribute-secrets.yml   obsolete: per-repo secret fan-out (pre-Team)
+workflow-templates/pr-checks.yml           obsolete: starter workflow from the per-repo era
 pr-agent/org.pr_agent.toml                 central PR-Agent tuning (no secrets)
 best-practices/*/SKILL.md                  review guidance injected into LLM prompts
-scripts/enroll.sh                          open one enrollment PR per repo
-scripts/set-secrets.sh                     distribute/rotate the secrets from a laptop
+scripts/enroll.sh                          obsolete: opened one enrollment PR per repo
+scripts/set-secrets.sh                     obsolete: distributed secrets from a laptop
 scripts/sync-from-stark.sh                 pull upstream changes from the stark copy
 ```
 
@@ -20,20 +21,28 @@ This is a **sibling copy**, not a fork of a shared source. `stark-tech-space/.gi
 is the canonical one — the workflow logic was developed and debugged there — and this
 repo is the same content with the org identity swapped.
 
-The duplication is forced, not chosen: a reusable workflow in a **private** repository
-is callable only from repositories in the *same* organization, so `datamunger-ai` repos
-cannot `uses:` the stark copy. The alternative was making the stark repo public.
+The duplication *was* forced: a reusable workflow in a **private** repository is
+callable only from repositories in the same organization, so `datamunger-ai` repos could
+not `uses:` the stark copy.
+
+That constraint no longer applies here. This repo went public on 13 Aug 2026, and a
+public reusable workflow is callable from anywhere. The two copies now stay separate by
+choice rather than necessity — they differ in identity, review guidance and rulesets,
+and `sync-from-stark.sh` is what keeps the shared parts aligned. If stark ever goes
+public too, one copy could serve both.
 
 What differs on purpose:
 
 | | stark | here |
 | --- | --- | --- |
-| deploy key | on `stark-tech-space/.github` | its own, on this repo — a deploy key is scoped to one repository and cannot be shared |
-| router key | `stark-llm-router-key` | same credential; one LiteLLM router serves both orgs, so `set-secrets.sh` falls back to the stark Keychain entry |
+| config access | read-only deploy key on `stark-tech-space/.github` | none needed — this repo is public, so the caller's own `GITHUB_TOKEN` clones it |
+| router key | per-repo secret from `stark-llm-router-key` | one **org** secret, `visibility: private`; same credential, one LiteLLM router serves both orgs |
+| enrollment | one caller workflow per repo, via `enroll.sh` | none — an org ruleset injects `org-pr-checks.yml` everywhere |
 | sticky comment marker | `<!-- stark-pr-checks -->` | `<!-- dm-pr-checks -->` |
 | `best-practices/` | cross-stack + FastAPI/SQLAlchemy + NestJS/Prisma | cross-stack only — see *best-practices/* below |
 | `detect_rulesets` | NestJS detection, first-match-wins | React + Rust detection, accumulates |
-| Actions minutes | its own 2,000/month | its own 2,000/month — the pools are not shared |
+| plan | Free | Team |
+| Actions minutes | its own 2,000/month | its own 3,000/month — the pools are not shared |
 
 `scripts/sync-from-stark.sh` pulls the shared files across and rewrites the identity,
 showing a diff before it writes anything. Run it after a change lands upstream.
@@ -96,176 +105,72 @@ Org → Settings → Actions → General:
 Nothing here needs *Allow GitHub Actions to create and approve pull requests* —
 this workflow never opens or approves a PR.
 
-### 3. Add the router key as a **repository** secret
+### 3. Add the router key as an **organization** secret
 
-> **Not an organization secret.** `datamunger-ai` is on the GitHub Free plan,
-> where *"organization-level secrets and variables are not accessible by private
-> repositories"*. An org secret would resolve to an empty string in every private
-> repo and PR-Agent would fail to authenticate. Use a repo secret on each enrolled
-> repository instead:
+`datamunger-ai` is on GitHub Team, where organization secrets *are* readable by
+private repositories. One secret, one place to rotate:
 
 ```bash
-gh secret set LLM_ROUTER_KEY --repo datamunger-ai/<repo> --body '<router-key>'
+gh secret set LLM_ROUTER_KEY --org datamunger-ai --visibility private --body '<router-key>'
 ```
 
-`scripts/enroll.sh` prints this command in each enrollment PR body as a reminder.
+`--visibility private` covers every private repo in the org, including ones created
+later. The nine per-repo copies this replaced were deleted on 13 Aug 2026.
 
-On GitHub Team or above, switch to a single organization secret scoped to the
-enrolled repositories — it is one place to rotate instead of N.
+> **Historical note.** Until the org moved to Team this had to be a repository secret
+> on each enrolled repo, because organization secrets are not readable by private
+> repositories on GitHub **Free** — an org secret resolved to an empty string and
+> PR-Agent failed to authenticate. `scripts/set-secrets.sh` and the
+> `distribute-secrets.yml` workflow exist for that world. Neither is needed now.
 
-### 3b. Give enrolled repos read access to this one
+### 3b. Reading this repository from a product repo
 
-> **Blocked in this org right now.** `datamunger-ai` sets
-> `deploy_keys_enabled_for_repositories = false`, an organization-wide policy, so
-> `POST /repos/datamunger-ai/.github/keys` answers
-> `422 "Deploy keys are disabled for this repository"`. There is no per-repository
-> override — the setting exists only at org level.
+The LLM review job reads its pr-agent tuning and review skills from here. A job's own
+`GITHUB_TOKEN` is scoped to the repository that triggered it, so while this repo was
+private the checkout failed with `Repository not found` and needed a credential.
+
+**This repository has been public since 13 Aug 2026**, so no credential is involved:
+`actions/checkout` clones it with the caller's own token. What is published is the
+workflow logic and the review prompts; there are no secrets in them, and the full
+history was scanned for private keys and tokens before the switch.
+
+> **Why not the deploy key.** That was the original design and it never once worked.
+> `datamunger-ai` sets `deploy_keys_enabled_for_repositories = false` at org level with
+> no per-repository override, so `POST /repos/datamunger-ai/.github/keys` answered
+> `422 "Deploy keys are disabled for this repository"`. The keypair was generated
+> (`~/.ssh/datamunger_orgcfg_ed25519`) but its public half could never be registered,
+> so `llm-review` gated on an absent `ORG_CONFIG_SSH_KEY` and skipped on **every PR in
+> every repo** from enrollment until 13 Aug — while reporting `success`, because each
+> step after the gate was skipped and the job itself is `continue-on-error`. A green
+> check that never ran is worse than a red one. Making this repo public removed the
+> credential from the design entirely; the gate now tests `LLM_ROUTER_KEY`, which is
+> what actually decides whether a review can run.
 >
-> Consequence: the deterministic jobs (`secrets`, `sast`, `deps`) are fully live, and
-> `llm-review` logs `ORG_CONFIG_SSH_KEY is not set ... skipping` and does nothing. That
-> is the designed degradation, not a failure — no job goes red.
->
-> The keypair is already generated (`~/.ssh/datamunger_orgcfg_ed25519`, fingerprint
-> `SHA256:r+TP7uO0L+Ltcdpg0iNvy/HLqrJDMkS1eHEAcEMdC5M`) and its private half is stored
-> in the Keychain as `datamunger-orgcfg-ssh-key` and as a secret on this repository.
->
-> It is deliberately **not** on the enrolled repos. The gate step tests only whether
-> the secret is non-empty, so a private key whose public half is unregistered turns the
-> designed skip into `git@github.com: Permission denied (publickey)` — a red
-> `llm-review` on every PR, hidden from the overall result by `continue-on-error` but
-> visible in the checks list. An absent secret is the state that degrades quietly.
->
-> So once an owner (`skylinezum`) ticks *Organization settings → Repository → Deploy
-> keys → allow*, it takes two commands:
->
-> ```bash
-> gh api -X POST repos/datamunger-ai/.github/keys \
->   -f title='pr-checks config read-only (deploy key)' \
->   -f key="$(cat ~/.ssh/datamunger_orgcfg_ed25519.pub)" -F read_only=true
-> ./scripts/set-secrets.sh --all-enrolled     # distributes the private half
-> ```
->
-> If that policy is not going to change, the alternative that needs no credential at
-> all is making this repository public — a public repo is cloned by the caller's own
-> `GITHUB_TOKEN`, so `ORG_CONFIG_SSH_KEY` disappears from the caller workflow. That
-> publishes the workflow logic and review prompts; there are no secrets in them.
+> `ORG_CONFIG_SSH_KEY` is still declared as a `workflow_call` secret so that any caller
+> still passing it does not error. It is ignored.
 
+### 4. Enrollment: there isn't one
 
-The LLM review job reads its configuration and review skills from this repository.
-A job's own `GITHUB_TOKEN` is scoped to the repository that triggered it and cannot
-clone another private repo — the checkout fails with `Repository not found`.
+Nothing is copied into product repos. The organization ruleset **`org PR checks
+required`** injects `.github/workflows/org-pr-checks.yml@v1` from this repository into
+every repo in the org — including repos that do not exist yet. A new repository is
+covered the moment it is created, with no step for anyone to forget.
 
-The credential is a **read-only deploy key on this repository**, not a PAT: it is
-scoped to exactly one repo, cannot write, is not tied to anyone's user account, and
-unlike a fine-grained PAT it can be created through the API (there is no REST
-endpoint that mints PATs).
+`org-pr-checks.yml` is a thin `on: pull_request` wrapper around
+`reusable-pr-checks.yml`. Both files are needed because the ruleset's `workflows` rule
+only accepts workflows triggered by `pull_request`, `pull_request_target` or
+`merge_queue`, and a `workflow_call` workflow has none of those.
 
-Create it once:
+Because the wrapper is org-wide, its `semgrep_rulesets` are the **union** of the
+languages in the org rather than a per-repo selection:
 
-```bash
-ssh-keygen -t ed25519 -N '' -C 'org-pr-checks-config-readonly' -f /tmp/orgcfg_key
-gh api -X POST repos/datamunger-ai/.github/keys \
-  -f title='pr-checks config read-only (deploy key)' \
-  -f key="$(cat /tmp/orgcfg_key.pub)" -F read_only=true
+```
+p/default p/owasp-top-ten p/secrets p/typescript p/javascript p/python p/rust
 ```
 
-Then distribute the private half to each enrolled repo:
-
-```bash
-gh secret set ORG_CONFIG_SSH_KEY --repo datamunger-ai/<repo> \
-  --body "$(cat /tmp/orgcfg_key)"
-```
-
-Keep the private key somewhere durable (a password manager) — you need it for every
-future enrollment. To revoke, delete the deploy key on this repository; every
-consumer loses access at once.
-
-Without this secret the LLM review job runs, logs a notice and skips. That is
-deliberate: PR-Agent with stock settings would post the "no issues found" comments
-this whole setup exists to suppress, so no config means no review.
-
-### 3c. Distributing both secrets
-
-Every enrolled repository needs **both** `LLM_ROUTER_KEY` and `ORG_CONFIG_SSH_KEY`,
-because organization secrets are unreadable from private repos on the Free plan.
-
-There are two ways to do it. Both keep the values in one place; they differ in where
-that place is.
-
-#### From this repository (no local copy of anything)
-
-Both values are already stored as secrets **on this repository**. Add one more —
-`SECRETS_ADMIN_TOKEN`, a fine-grained PAT with *Secrets: Read and write* on the
-repositories being enrolled — and then distribution is a button:
-
-*Actions → Distribute repo secrets → Run workflow* → target `all-enrolled`, leave
-`dry_run` checked to see the list first.
-
-The PAT is the one piece that still needs the web UI; GitHub exposes no API that
-mints PATs. The job's own `GITHUB_TOKEN` is scoped to this repository and cannot
-write another repository's secrets, which is why the token is unavoidable.
-
-Note what is *not* possible: a local script cannot read these values back out of
-this repository. Actions secrets are write-only — `GET /repos/{owner}/{repo}/actions/secrets/{name}`
-returns `{name, created_at, updated_at}` and no value. Inside a workflow run they
-are materialised as env, which is why the distribution lives in a workflow.
-
-#### From a laptop
-
-`scripts/set-secrets.sh` does the same thing locally. It reads the values from the
-macOS Keychain, so nothing has to be exported per run:
-
-```bash
-security add-generic-password -a "$USER" -s datamunger-llm-router-key -w
-security add-generic-password -a "$USER" -s datamunger-orgcfg-ssh-key -w < ~/.ssh/datamunger_orgcfg_ed25519
-```
-
-Environment variables still win when set, for CI or one-off overrides:
-
-```bash
-export LLM_ROUTER_KEY='sk-...'
-export ORG_CONFIG_SSH_KEY_FILE=~/.ssh/datamunger_orgcfg_ed25519
-
-./scripts/set-secrets.sh --dry-run --all-enrolled   # see what it would touch
-./scripts/set-secrets.sh --all-enrolled             # do it
-./scripts/set-secrets.sh sentinel_device minions_app   # or name repos explicitly
-```
-
-`--all-enrolled` derives the repo list from which repositories actually contain
-`.github/workflows/pr-checks.yml`, so a repo somebody else enrolled still gets its
-secrets. It checks the org's repos concurrently; expect ~30s.
-
-Exporting only one of the two variables rotates only that secret, which is what you
-want when the router key changes but the deploy key has not.
-
-On GitHub Team or above, delete this script: one organization secret scoped to the
-enrolled repositories replaces it, and rotation becomes a single edit instead of N.
-
-### 4. Enroll repos
-
-`datamunger-ai` is on the Free plan, so organization rulesets — and with them
-the "require workflows to pass before merging" rule that would enroll every repo
-automatically — are unavailable. Enrollment is therefore explicit: each repo needs
-its own caller workflow. `scripts/enroll.sh` opens that PR for you and picks the
-Semgrep rulesets from what the repo actually contains:
-
-```bash
-./scripts/enroll.sh --dry-run --all      # see the plan
-./scripts/enroll.sh sentinel_device      # enroll specific repos
-```
-
-To do it by hand instead:
-
-Copy `workflow-templates/pr-checks.yml` to the product repo as
-`.github/workflows/pr-checks.yml`, adjusting `semgrep_rulesets` for its stack:
-
-- Vite / Tauri React → `p/default p/owasp-top-ten p/secrets p/typescript p/javascript p/react`
-- Python → `p/default p/owasp-top-ten p/secrets p/python`
-- Rust → `p/default p/owasp-top-ten p/secrets p/rust`
-
-A repo can be more than one of these — `sentinel_device` ships a `proto-ts` client
-next to its `pyproject.toml` — and `detect_rulesets` in `enroll.sh` accumulates
-rather than first-match-wins for that reason.
+That costs almost nothing. Semgrep rules are language-tagged, so `p/python` simply
+matches nothing in a Rust repo. Adding a language means editing one line here instead
+of opening a PR against every repo.
 
 Verified to resolve (200 from `https://semgrep.dev/c/p/<id>`, the endpoint Semgrep
 itself fetches): `p/default`, `p/owasp-top-ten`, `p/cwe-top-25`, `p/secrets`,
@@ -273,50 +178,84 @@ itself fetches): `p/default`, `p/owasp-top-ten`, `p/cwe-top-25`, `p/secrets`,
 `p/rust`. **`p/express` and `p/prisma` return 404** — Semgrep fails the whole run on
 an unknown config, so check a new id with that URL before adding it.
 
-Because `workflow-templates/` is present, the same file also appears under
-*Actions → New workflow* in every repo in the org, so enrolling can be done from
-the UI instead.
+> `scripts/enroll.sh` and `workflow-templates/pr-checks.yml` are from the per-repo era.
+> Thirteen enrollment PRs were closed unmerged on 13 Aug and the two repos that had
+> already merged a local caller had it removed, so that no PR runs the same five jobs
+> twice.
 
-## Enforcement: what the Free plan cannot do
+## Adding a rule to a live org: trigger the backlog
 
-Blocking a merge requires branch protection or a ruleset. Both are unavailable on
-private repositories on the Free plan — the API answers:
+A required workflow is satisfied only by a run that **exists**. Every pull request
+opened *before* the rule was created has no such run and no reason to produce one, so
+each one sits permanently blocked on a check that will never arrive.
 
-```
-GET /repos/datamunger-ai/sentinel_web/branches/dev/protection
-403  "Upgrade to GitHub Pro or make this repository public to enable this feature."
-GET /repos/datamunger-ai/sentinel_web/rulesets
-403  (same)
-```
+This is the same failure the caveat below describes, reached by a different route, and
+it fired the day the rule went in: 21 open Dependabot PRs, all created about half an
+hour before the ruleset, all instantly unmergeable.
 
-So until the org moves to Team or above, a failing `secrets` job shows a red ✗ on
-the PR but nothing stops someone clicking merge. Enforcement is social.
+The fix is to make each open PR emit a fresh `pull_request` event:
 
-Once on Team, add required status checks via an **organization ruleset** targeting
-all repos. The check names come from the caller job id plus the called job id:
+```bash
+# Dependabot PRs — force-pushes the branch, fires `synchronize`
+gh pr comment <n> --repo datamunger-ai/<repo> --body '@dependabot recreate'
 
-```
-checks / secrets
-checks / sast
-checks / deps
+# human PRs — fires `reopened`
+gh pr close <n> --repo datamunger-ai/<repo> && gh pr reopen <n> --repo datamunger-ai/<repo>
 ```
 
-Do **not** add `checks / llm-review`.
+Do **not** close/reopen a Dependabot PR to do this. A human closing a Dependabot PR is
+a signal to stop offering that version; `recreate` is the same trigger without the
+dismissal.
 
-One caveat that bites here: a job skipped by an `if:` condition reports success and
-does not block, but a workflow that never runs at all (path filters, branch
-filters) leaves its required check pending forever and blocks the PR. That is why
-this workflow has no `paths:` filter on the caller — do not add one to a job you
-have made required.
+## Enforcement
+
+Both rules live as **organization rulesets**, so they apply to every repository and to
+repositories created later:
+
+| ruleset | rules | bypass |
+|---|---|---|
+| `default branch baseline` | `pull_request` (1 approval, stale reviews dismissed, threads resolved), `non_fast_forward`, `deletion` | OrganizationAdmin |
+| `org PR checks required` | `workflows` &rarr; `org-pr-checks.yml@v1` | OrganizationAdmin |
+
+The workflow rule is a hard gate, not a warning. An owner-level write to a default
+branch is refused with:
+
+```
+Repository rule violations found
+Required workflow 'Org PR Checks' is not satisfied
+```
+
+Keep the `OrganizationAdmin` bypass on **both**. Without it on the workflow rule, a bad
+`v1` tag or an Actions outage freezes merges across the whole org with no escape hatch
+— not even for the PR that would fix the workflow.
+
+What can actually fail the run is narrower than the rule suggests:
+
+| job | fails the run? |
+|---|---|
+| `secrets` | **always** — no input disables it. A verified live credential in a diff stops the merge for everyone. |
+| `sast` | only when `block_on_sast: true`. Currently `false`. |
+| `deps` | only when `block_on_deps: true`. Currently `false`. |
+| `llm-review` | never. `continue-on-error`, and it must never be a required check. |
+
+Adding `checks / secrets`, `checks / sast` and `checks / deps` as **required status
+checks** is a separate, more brittle mechanism and is deliberately not used. One caveat
+bites there: a job skipped by an `if:` condition reports success and does not block, but
+a workflow that never runs at all (path filters, branch filters) leaves its required
+check pending forever and blocks the PR. That is why the wrapper has no `paths:` filter
+— do not add one to a job you have made required.
 
 ## Actions minutes are the real constraint
 
-The Free plan includes 2,000 Actions minutes per month for private repositories,
-org-wide. Billing sums minutes across parallel jobs, so one PR through these four
-jobs costs roughly 6–15 minutes. That is on the order of 150–300 PRs a month for
-the whole organization. This org has 16 private repos, 8 of them enrolled, so the
-budget is comfortable — but note that `stark-tech-space` has its own separate 2,000
-minutes; the two orgs do not share a pool.
+The Team plan includes 3,000 Actions minutes per month for private repositories,
+org-wide. Billing sums minutes across parallel jobs, so one PR through these four jobs
+costs roughly 6–15 minutes — on the order of 200–500 PRs a month for the whole
+organization.
+
+Note what changed with org-wide injection: this used to cover 8 enrolled repos out of
+16 and was described as comfortable. It now covers **all 19**, plus every repo created
+from here on. Watch the number. `stark-tech-space` has its own separate pool; the two
+orgs do not share.
 
 Treat `runs_on: self-hosted` as the default, not an optimization:
 
@@ -329,18 +268,13 @@ Self-hosted runner minutes are free on every plan.
 
 ## Rollout
 
-Start with `block_on_sast: false` and `block_on_deps: false` for the first week on
-each repo. Existing codebases have a backlog; you want to see the volume before it
-starts blocking merges. Semgrep is diff-aware (`--baseline-commit`) so it only
-reports what the PR introduces, but OSV reports the whole dependency tree.
+`block_on_sast` and `block_on_deps` are both `false`. Existing codebases have a
+backlog and you want to see its volume before it starts blocking merges. Semgrep is
+diff-aware (`--baseline-commit`) so it only reports what the PR introduces, but OSV
+reports the whole dependency tree.
 
-```yaml
-    with:
-      block_on_sast: false
-      block_on_deps: false
-```
-
-Then flip them per repo once the backlog is drained.
+Once that backlog is triaged, flip both in `org-pr-checks.yml` — one edit, every repo,
+rather than nineteen PRs.
 
 ## Why SARIF upload is off
 
