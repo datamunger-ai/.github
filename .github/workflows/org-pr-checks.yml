@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   checks:
-    uses: datamunger-ai/.github/.github/workflows/reusable-pr-checks.yml@70231ecf64fc15fdf71582a8cac5880a966e23b1
+    uses: datamunger-ai/.github/.github/workflows/reusable-pr-checks.yml@951b853f3f309ec3e7a495c3d881e8cc7bf40684
     with:
       semgrep_rulesets: 'p/default p/owasp-top-ten p/secrets p/typescript p/javascript p/python p/rust'
       # Reporting only until the first sweep's backlog has been triaged across
