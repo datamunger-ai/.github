@@ -41,7 +41,8 @@ def read_limits(settings):
                        "pr_reviewer.require_security_review", "pr_description.publish_description_as_comment",
                        "pr_description.publish_description_as_comment_persistent", "pr_description.use_description_markers",
                        "pr_reviewer.enable_review_labels_security", "pr_reviewer.enable_review_labels_effort",
-                       "pr_reviewer.persistent_comment", "pr_reviewer.publish_output_no_suggestions",
+                       "pr_reviewer.persistent_comment", "pr_reviewer.persistent_finding_state",
+                       "pr_reviewer.publish_output_no_suggestions",
                        "pr_reviewer.enable_review_coverage_footer", "github_action_config.enable_output",
                        "github_action_config.handle_push_trigger", "github_action_config.push_trigger_ignore_merge_commits",
                        "github_action_config.push_trigger_ignore_bot_commits"):
@@ -73,8 +74,10 @@ def read_limits(settings):
                 if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
                     return None
                 limits[key] = value
-            elif key in ("config.max_commits_tokens", "config.max_description_tokens"):
-                # Keep the provider's native semantics, including negative (omit) and zero (unlimited).
+            elif key in ("config.max_commits_tokens", "config.max_description_tokens",
+                         "pr_reviewer.max_previous_findings_chars",
+                         "config.patch_extra_lines_before", "config.patch_extra_lines_after"):
+                # Let the native handlers interpret zero and apply their own limits.
                 if type(value) is not int:
                     return None
                 limits[key] = value
