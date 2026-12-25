@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   checks:
-    uses: datamunger-ai/.github/.github/workflows/reusable-pr-checks.yml@v1
+    uses: datamunger-ai/.github/.github/workflows/reusable-pr-checks.yml@70231ecf64fc15fdf71582a8cac5880a966e23b1
     with:
       semgrep_rulesets: 'p/default p/owasp-top-ten p/secrets p/typescript p/javascript p/python p/rust'
       # Reporting only until the first sweep's backlog has been triaged across
@@ -38,4 +38,4 @@ jobs:
     secrets:
       # Organization secret, visible to the repositories in its scope. Repos
       # outside that scope skip the advisory review and run everything else.
-      LLM_ROUTER_KEY: ${{ secrets.LLM_ROUTER_KEY }}
+      PR_AGENT_OPENROUTER_KEY: ${{ secrets.PR_AGENT_OPENROUTER_KEY }}
