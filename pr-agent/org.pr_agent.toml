@@ -1,7 +1,7 @@
 # Org-wide PR-Agent tuning for datamunger-ai.
 #
 # Loaded via CONFIG__EXTRA_CONFIG_URL pointing at this file's checked-out path.
-# The workflow disables repository overrides to keep routing under org control.
+# Only validated settings from the default branch can override these defaults.
 # Credentials are provided only by the PR_AGENT_OPENROUTER_KEY secret.
 
 [config]
@@ -24,10 +24,6 @@ push_commands = ["/review"]
 # or a bot's push does not re-trigger a review.
 push_trigger_ignore_merge_commits = true
 push_trigger_ignore_bot_commits = true
-
-[openrouter]
-reasoning_effort = "none"
-max_tokens = 4000
 
 [pr_reviewer]
 num_max_findings = 2

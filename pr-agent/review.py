@@ -19,38 +19,66 @@ FIELDS = {
 }
 
 
+def canonical(name):
+    return name.strip().upper().lower()
+
+
 def read_limits(settings):
     limits = {}
     for section, values in settings.items():
-        section = section.lower()
-        if section not in ("config", "ignore", "pr_reviewer", "github_action_config", "openrouter"):
+        section = canonical(section)
+        if section not in ("config", "ignore", "bad_extensions", "pr_reviewer",
+                           "github_action", "github_action_config", "openrouter"):
             continue
         if not isinstance(values, dict):
             return None
         for name, value in values.items():
-            key = section + "." + name.lower()
+            key = section + "." + canonical(name)
             if key in limits:
                 return None
-            if key in ("config.publish_output", "pr_reviewer.inline_key_issues", "github_action_config.enable_output"):
+            if key in ("config.publish_output", "config.publish_output_progress", "config.skip_unchanged_diff",
+                       "config.use_extra_bad_extensions", "pr_reviewer.inline_key_issues",
+                       "pr_reviewer.enable_review_labels_security", "pr_reviewer.enable_review_labels_effort",
+                       "pr_reviewer.persistent_comment", "pr_reviewer.publish_output_no_suggestions",
+                       "pr_reviewer.enable_review_coverage_footer", "github_action_config.enable_output",
+                       "github_action_config.handle_push_trigger", "github_action_config.push_trigger_ignore_merge_commits",
+                       "github_action_config.push_trigger_ignore_bot_commits"):
                 if not isinstance(value, bool):
                     return None
-                if not value:
-                    limits[key] = False
-            elif key == "config.repo_context_files":
-                if value != []:
+                limits[key] = value
+            elif key in ("github_action.auto_review", "github_action.auto_describe", "github_action.auto_improve"):
+                # The legacy section takes precedence over the caller flags. Only allow opt-outs.
+                if value is not False:
                     return None
-                limits[key] = []
-            elif section == "ignore":
-                if key not in ("ignore.glob", "ignore.regex"):
+                limits[key] = False
+            elif key == "github_action_config.pr_actions":
+                items = value.split(",") if isinstance(value, str) else value
+                if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                    return None
+                limits[key] = value
+            elif key == "github_action_config.push_commands":
+                if value not in ([], "", "/review", ["/review"]):
+                    return None
+                limits[key] = value
+            elif key == "config.repo_context_files":
+                if value not in ([], ["AGENTS.md"], "AGENTS.md"):
+                    return None
+                limits[key] = value
+            elif section in ("ignore", "bad_extensions"):
+                if key not in ("ignore.glob", "ignore.regex", "bad_extensions.default", "bad_extensions.extra"):
                     return None
                 items = [value] if isinstance(value, str) else value
                 if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
                     return None
                 limits[key] = value
+            elif key == "config.temperature":
+                if type(value) not in (int, float) or not 0 <= value <= 1:
+                    return None
+                limits[key] = value
             elif key.startswith(("config.repo_context_", "config.ignore_language_framework")):
                 return None
             elif key in ("config.enable_claude_extended_thinking", "config.extended_thinking_budget_tokens",
-                         "config.extended_thinking_max_output_tokens", "config.seed", "config.temperature",
+                         "config.extended_thinking_max_output_tokens", "config.seed",
                          "config.max_output_tokens", "config.reasoning_effort",
                          "config.max_model_tokens", "config.custom_model_max_tokens", "openrouter.max_tokens",
                          "openrouter.reasoning_effort", "openrouter.reasoning_max_tokens"):
@@ -60,19 +88,31 @@ def read_limits(settings):
 
 
 def apply_limits(runner, limits):
-    from pr_agent.algo.file_filter import filter_ignored_with_status, split_glob_patterns
+    from pr_agent.algo.file_filter import filter_ignored_with_status
+    from pr_agent.agent import pr_agent
     from pr_agent.git_providers import github_provider
 
-    settings = runner.get_settings()
-    for key, value in limits.items():
-        if key.startswith("ignore."):
-            if isinstance(value, str):
-                value = split_glob_patterns(value) if key == "ignore.glob" else [value]
-            value = list(settings.get(key, [])) + value
-        settings.set(key, value)
-        if settings.get(key) != value:
-            return False
+    # The runner replays the organization settings on each command. Restore
+    # the trusted repository values afterwards, before evaluating event gates.
+    load = runner.apply_repo_settings
 
+    def load_with_limits(url):
+        try:
+            provider = load(url)
+            settings = runner.get_settings()
+            for key, value in limits.items():
+                settings.set(key, value)
+                if settings.get(key) != value:
+                    raise ValueError
+            if "ignore.glob" in limits or "ignore.regex" in limits:
+                strict_filter([])
+            return provider
+        except Exception:
+            print("::notice::Could not apply repository constraints. PR not reviewed.")
+            sys.exit(0)
+
+    runner.apply_repo_settings = load_with_limits
+    pr_agent.apply_repo_settings = load_with_limits
     if "ignore.glob" in limits or "ignore.regex" in limits:
         def strict_filter(files):
             filtered, complete = filter_ignored_with_status(files)
@@ -82,7 +122,6 @@ def apply_limits(runner, limits):
             return filtered
 
         github_provider.filter_ignored = strict_filter
-        strict_filter([])
     return True
 
 
@@ -101,12 +140,12 @@ def read_policy(directory):
         settings = tomllib.load(source)
     rules = {}
     for section, values in settings.items():
-        if section.lower() != "config":
+        if canonical(section) != "config":
             continue
         if not isinstance(values, dict):
             return None
         for key, value in values.items():
-            key = key.lower()
+            key = canonical(key)
             if key == "disable_auto_feedback" and value is not False:
                 return None
             if key not in FIELDS:
@@ -122,6 +161,8 @@ def read_policy(directory):
     limits = read_limits(settings)
     if limits is None:
         return None
+    # Also replace built-in title filters when the repository explicitly clears them.
+    limits.update({"config." + key: patterns for key, patterns in rules.items()})
     return {key: patterns for key, patterns in rules.items() if patterns}, limits
 
 
