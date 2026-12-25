@@ -1,62 +1,15 @@
 # Org-wide PR-Agent tuning for datamunger-ai.
 #
 # Loaded via CONFIG__EXTRA_CONFIG_URL pointing at this file's checked-out path.
-# It is merged per-section over the shipped configuration.toml and *before* any
-# repo-local .pr_agent.toml, so a product repo can still override a single key
-# without copying this whole file.
-#
-# NO SECRETS HERE. The router key comes from the LLM_ROUTER_KEY org secret,
-# injected as OPENROUTER__KEY by the reusable workflow.
-#
-# Design intent: a *miss* is cheap and a *false pass* is impossible — the tool is
-# never allowed to say "this PR looks fine".
+# The workflow disables repository overrides to keep routing under org control.
+# Credentials are provided only by the PR_AGENT_OPENROUTER_KEY secret.
 
 [config]
-# Every id here is resolved by the datamunger LiteLLM router, never by the upstream
-# vendor directly. Two different prefixes do that, and they are not interchangeable:
-#
-#   openai/<router-id>       LiteLLM strips "openai/" and sends the rest to
-#                            OPENAI__API_BASE, which the reusable workflow points at
-#                            the router. This is how a vertex_ai/... or anthropic/...
-#                            id reaches us: writing the bare id instead would make
-#                            LiteLLM call Google or Anthropic directly, with
-#                            credentials the job does not have.
-#   openrouter/openrouter/…  LiteLLM strips one "openrouter/" and the router resolves
-#                            what is left. Only ids with this prefix are affected by
-#                            the [openrouter] section below.
-#
-# Measured 2026-08-10, 42k-token diff, three trials each, through the router:
-#   vertex_ai/claude-haiku-4-5@20251001   8.4-9.2s   621-680 completion tokens
-#   anthropic/claude-haiku-4-5            9-11s      589-773
-#   vertex_ai/claude-sonnet-4-6           18-19s     687-758   ~3x the price
-#   poolside/laguna-s-2.1:free            7-288s     390-13233 (see [openrouter])
-# At roughly 42.5k prompt + 750 completion tokens a review costs about $0.046 on
-# Haiku and $0.139 on Sonnet, so ~$14 vs ~$42 a month at 300 reviews.
-#
-# Haiku on Vertex is the primary because it was both the fastest and the steadiest.
-# The first fallback is the same model class reached through the router's direct
-# Anthropic deployment, so a Vertex-side outage does not change the review's
-# character. The last fallback is free: if both paid paths break, an advisory review
-# from a weaker model still beats no review, and it cannot fail the build either way.
-#
-# Note the pinned @20251001: Vertex has no Haiku on `global` unless it is enabled in
-# the project, and `vertex_ai/claude-haiku-4-5@default` still 404s. Re-check with a
-# real request before assuming a new Claude id resolves — of 37 vertex_ai/claude ids
-# the router advertises, only haiku-4-5, sonnet-4-6 and opus-4-8 actually answer.
-model = "openai/vertex_ai/claude-haiku-4-5@20251001"
-fallback_models = [
-    "openai/anthropic/claude-haiku-4-5",
-    "openrouter/openrouter/poolside/laguna-s-2.1:free",
-]
-# The prefixed forms above do not match pr_agent/algo/__init__.py::MAX_TOKENS, so the
-# limit has to be stated. 200k is Haiku 4.5's context window.
+# Keep the Haiku 4.5 family. Skip review on failure instead of changing models.
+model = "openrouter/anthropic/claude-haiku-4.5"
+fallback_models = []
 custom_model_max_tokens = 200000
-# Cover the whole diff on large PRs. A silently clipped review that still renders
-# as a complete review is exactly the false-assurance failure we are designing out.
 max_model_tokens = 120000
-# Not an upper bound in practice: a CI review measured 409s and 435s inside a single
-# call with this set to 180. That was the free model running away, which the cap in
-# [openrouter] now bounds; the job's timeout-minutes remains the only hard ceiling.
 ai_timeout = 180
 
 [github_action_config]
@@ -73,25 +26,7 @@ push_trigger_ignore_merge_commits = true
 push_trigger_ignore_bot_commits = true
 
 [openrouter]
-# Applies ONLY to models addressed as "openrouter/..." — here, the free last-resort
-# fallback. The key and api_base are injected as OPENROUTER__KEY / OPENROUTER__API_BASE
-# by the reusable workflow, never from this file.
-#
-# Both keys below are read by litellm_ai_handler for openrouter/* models specifically;
-# their `[config]` namesakes are not equivalent. config.reasoning_effort only reaches
-# gpt-5* and the SUPPORT_REASONING_EFFORT_MODELS list, so for these ids it does
-# nothing — moving this key out of this section silently disables it.
-reasoning_effort = "none"  # -> extra_body.reasoning = {"enabled": false}
-
-# Bounds the failure that produced the router's 600s slow-response alerts. Measured
-# 2026-08-10 on poolside/laguna-s-2.1:free with a 42k-token prompt: the same request
-# usually returns ~390 completion tokens in ~10s, but occasionally runs away — one
-# trial emitted 13,233 tokens over 288s, and two CI reviews took 409s and 435s. Free
-# generation runs at roughly 40-45 tok/s, so an uncapped runaway becomes minutes.
-# 4000 tokens is ~5x a normal review and ~90s at that rate.
-#
-# What the slowness is NOT: rate limiting returns a fast 429 (gemma-4-31b:free does
-# so in ~23s, every time), and prompt size is cheap (42k tokens ingest in ~10s).
+reasoning_effort = "none"
 max_tokens = 4000
 
 [pr_reviewer]
@@ -99,7 +34,7 @@ num_max_findings = 2
 
 # The single most important key in this file. With false, PR-Agent posts NOTHING
 # when it finds nothing. An absent comment reads as "no signal"; a green comment
-# reads as "reviewed and approved", which a free 30B model has not earned.
+# reads as "reviewed and approved", which an advisory review cannot establish.
 publish_output_no_suggestions = false
 
 # Sub-sections that produce confident-sounding *assertions* rather than findings.
