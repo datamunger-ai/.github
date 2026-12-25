@@ -598,7 +598,7 @@ jobs:
           repository: datamunger-ai/.github
           path: .orgconfig
           persist-credentials: false
-          ref: 7bdb86fabc89482a9d0da1cd2f5d20b371ae5b3d
+          ref: 0177516cde5dfa20851387f059e244b774ada032
 
       - name: PR-Agent review
         if: steps.gate.outputs.ok == 'true'
