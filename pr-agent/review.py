@@ -37,6 +37,7 @@ def read_limits(settings):
             if key in limits:
                 return None
             if key in ("config.publish_output", "config.publish_output_progress", "config.skip_unchanged_diff",
+                       "config.allow_dynamic_context",
                        "config.use_extra_bad_extensions", "pr_reviewer.inline_key_issues",
                        "pr_reviewer.require_security_review", "pr_description.publish_description_as_comment",
                        "pr_description.publish_description_as_comment_persistent", "pr_description.use_description_markers",
@@ -75,7 +76,7 @@ def read_limits(settings):
                     return None
                 limits[key] = value
             elif key in ("config.max_commits_tokens", "config.max_description_tokens",
-                         "pr_reviewer.max_previous_findings_chars",
+                         "pr_reviewer.max_previous_findings_chars", "config.max_extra_lines_before_dynamic_context",
                          "config.patch_extra_lines_before", "config.patch_extra_lines_after"):
                 # Let the native handlers interpret zero and apply their own limits.
                 if type(value) is not int:
