@@ -27,7 +27,7 @@ def read_limits(settings):
     limits = {}
     for section, values in settings.items():
         section = canonical(section)
-        if section not in ("config", "ignore", "bad_extensions", "pr_reviewer",
+        if section not in ("config", "ignore", "bad_extensions", "pr_reviewer", "pr_description",
                            "github_action", "github_action_config", "openrouter"):
             continue
         if not isinstance(values, dict):
@@ -38,6 +38,8 @@ def read_limits(settings):
                 return None
             if key in ("config.publish_output", "config.publish_output_progress", "config.skip_unchanged_diff",
                        "config.use_extra_bad_extensions", "pr_reviewer.inline_key_issues",
+                       "pr_reviewer.require_security_review", "pr_description.publish_description_as_comment",
+                       "pr_description.publish_description_as_comment_persistent", "pr_description.use_description_markers",
                        "pr_reviewer.enable_review_labels_security", "pr_reviewer.enable_review_labels_effort",
                        "pr_reviewer.persistent_comment", "pr_reviewer.publish_output_no_suggestions",
                        "pr_reviewer.enable_review_coverage_footer", "github_action_config.enable_output",
@@ -69,6 +71,11 @@ def read_limits(settings):
                     return None
                 items = [value] if isinstance(value, str) else value
                 if not isinstance(items, list) or any(not isinstance(item, str) for item in items):
+                    return None
+                limits[key] = value
+            elif key in ("config.max_commits_tokens", "config.max_description_tokens"):
+                # Keep the provider's native semantics, including negative (omit) and zero (unlimited).
+                if type(value) is not int:
                     return None
                 limits[key] = value
             elif key == "config.temperature":
