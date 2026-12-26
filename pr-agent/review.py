@@ -37,7 +37,7 @@ def read_limits(settings):
             if key in limits:
                 return None
             if key in ("config.publish_output", "config.publish_output_progress", "config.skip_unchanged_diff",
-                       "config.allow_dynamic_context",
+                       "config.allow_dynamic_context", "config.retry_same_model_on_timeout",
                        "config.use_extra_bad_extensions", "pr_reviewer.inline_key_issues",
                        "pr_reviewer.require_security_review", "pr_description.publish_description_as_comment",
                        "pr_description.publish_description_as_comment_persistent", "pr_description.use_description_markers",
@@ -157,7 +157,7 @@ def read_policy(directory):
             return None
         for key, value in values.items():
             key = canonical(key)
-            if key == "disable_auto_feedback" and value is not False:
+            if key in ("disable_auto_feedback", "enable_per_directory_settings") and value is not False:
                 return None
             if key not in FIELDS:
                 if key.startswith(("include_pr_", "ignore_pr_")):
