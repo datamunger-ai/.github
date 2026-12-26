@@ -1,0 +1,9 @@
+name: Advisory PR review
+description: Honor default-branch opt-out before running PR-Agent with redirects disabled.
+runs:
+  using: docker
+  image: docker://pragent/pr-agent@sha256:94c7134dc1d6addde4e3d62738d6076996e3cf0ef561fc5e15eb72d46667e2dd
+  entrypoint: /app/.venv/bin/python
+  args:
+    - -I
+    - /github/workspace/.orgconfig/pr-agent/review.py
