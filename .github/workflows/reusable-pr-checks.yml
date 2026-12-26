@@ -570,7 +570,8 @@ jobs:
           KEY_PRESENT: ${{ secrets.PR_AGENT_OPENROUTER_KEY != '' }}
         run: |
           if [ "$KEY_PRESENT" != true ]; then
-            echo "::notice::Missing review credentials. Skipping advisory review."
+            echo "::notice::PR not reviewed. Missing review credentials."
+            echo "PR not reviewed. Missing review credentials." >> "$GITHUB_STEP_SUMMARY"
             echo "ok=false" >> "$GITHUB_OUTPUT"
           else
             echo "ok=true" >> "$GITHUB_OUTPUT"
